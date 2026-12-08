@@ -129,30 +129,17 @@ fn ssh(p: &Profile, remote: &str) -> Result<(), String> {
         Err(format!("SSH exited with {status}"))
     }
 }
-fn scp(p: &Profile, src: &str, dst: &str, download: bool) -> Result<(), String> {
+fn scp(p: &Profile, src: &str, dst: &str, download: bool, remote_path: &str) -> Result<(), String> {
     let mut args = vec![
-        "-o".into(),
-        "BatchMode=yes".into(),
-        "-o".into(),
-        "StrictHostKeyChecking=yes".into(),
-        "-P".into(),
-        p.port.to_string(),
+        "-o".into(), "BatchMode=yes".into(),
+        "-o".into(), "StrictHostKeyChecking=yes".into(),
+        "-P".into(), p.port.to_string(),
     ];
     if p.identity != "-" && !p.identity.is_empty() {
         args.push("-i".into());
         args.push(p.identity.clone());
     }
-    // scp's remote syntax requires care: user-controlled remote paths are intentionally not accepted.
-    let remote = format!(
-        "{}@{}:{}",
-        p.user,
-        p.host,
-        if download {
-            "/tmp/gpushift/output/"
-        } else {
-            "/tmp/gpushift/input.blend"
-        }
-    );
+    let remote = format!("{}@{}:{}", p.user, p.host, remote_path);
     if download {
         args.push("-r".into());
         args.push(remote);
@@ -161,15 +148,12 @@ fn scp(p: &Profile, src: &str, dst: &str, download: bool) -> Result<(), String> 
         args.push(src.into());
         args.push(remote);
     }
-    let status = Command::new("scp")
-        .args(args)
-        .status()
+    let status = Command::new("scp").args(args).status()
         .map_err(|e| format!("scp: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("SCP exited with {status}"))
-    }
+    if status.success() { Ok(()) } else { Err(format!("SCP exited with {status}")) }
+}
+fn render_workspace(job: &str) -> String {
+    format!("/tmp/gpushift/jobs/{job}")
 }
 fn connection_status(p: &Profile) -> Result<(), String> {
     let mut args = ssh_args(p);
@@ -247,17 +231,21 @@ fn render(p: &Profile, file: &str, frame: u32, out: &str) -> Result<(), String> 
         return Err("Provide an existing .blend file".into());
     }
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    ssh(
-        p,
-        "mkdir -p /tmp/gpushift/output && rm -f /tmp/gpushift/output/frame_*",
-    )?;
-    scp(p, file, "", false)?;
-    let remote = format!(
-        "blender -b /tmp/gpushift/input.blend -o /tmp/gpushift/output/frame_##### -f {frame}"
-    );
-    ssh(p, &remote)?;
-    scp(p, "", out, true)?;
-    println!("Render transferred to {out}");
+    // Unique per invocation; no shared output deletion and no user-supplied remote paths.
+    let job = format!("{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?.as_nanos());
+    let workspace = render_workspace(&job);
+    ssh(p, &format!("mkdir -p {workspace}/output"))?;
+    scp(p, file, "", false, &format!("{workspace}/input.blend"))?;
+    ssh(p, &format!("blender -b {workspace}/input.blend -o {workspace}/output/frame_##### -f {frame}"))?;
+    scp(p, "", out, true, &format!("{workspace}/output/"))?;
+    let local_output = std::path::Path::new(out).join("output");
+    let has_render = fs::read_dir(&local_output)
+        .map_err(|e| format!("Render output missing: {e}"))?
+        .filter_map(Result::ok).any(|e| e.path().is_file());
+    if !has_render { return Err("No rendered files were downloaded".into()); }
+    println!("Render transferred to {}", local_output.display());
     Ok(())
 }
 fn stream(p: &Profile) -> Result<(), String> {
@@ -403,6 +391,11 @@ mod tests {
         let args=ssh_args(&p);
         assert!(args.windows(2).any(|w| w==["-o", "StrictHostKeyChecking=yes"]));
         assert_eq!(args.last().unwrap(), "ubuntu@example.com");
+    }
+    #[test]
+    fn render_workspace_is_isolated() {
+        assert_eq!(render_workspace("123-456"), "/tmp/gpushift/jobs/123-456");
+        assert_ne!(render_workspace("123-456"), render_workspace("123-457"));
     }
     #[test]
     fn quote_escapes_single_quotes() {
