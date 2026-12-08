@@ -1,7 +1,7 @@
 //! GPUShift v0.1: provider-neutral SSH GPU workload router.
 //! No third party crates. Does not pretend remote GPUs are native Metal devices.
 use std::{
-    env, fs, io,
+    env, fs,
     path::PathBuf,
     process::{Command, Stdio},
 };
@@ -26,9 +26,6 @@ fn valid_token(s: &str) -> bool {
 }
 fn valid_path(s: &str) -> bool {
     !s.is_empty() && !s.contains('\n') && !s.contains('\r') && !s.contains('\0')
-}
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 fn config_path() -> PathBuf {
     if let Ok(v) = env::var("GPUSHIFT_PROFILES") {
@@ -396,12 +393,11 @@ mod tests {
         assert_eq!(args.last().unwrap(), "ubuntu@example.com");
     }
     fn profile_line(id: &str) -> String {
-        format!("{id}\\tNVIDIA\\tRTX worker\\tgpu.example.com\\t22\\tubuntu\\t-\\t-")
-            .replace("\\t", "\t")
+        format!("{id}\tNVIDIA\tRTX worker\tgpu.example.com\t22\tubuntu\t-\t-")
     }
     #[test]
     fn parser_accepts_valid_profile_and_comments() {
-        let input = format!("# comment\\n{}\\n", profile_line("gpu1"));
+        let input = format!("# comment\n{}\n", profile_line("gpu1"));
         let profiles = parse_profiles(&input).unwrap();
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].id, "gpu1");
@@ -409,17 +405,17 @@ mod tests {
     #[test]
     fn parser_rejects_duplicates() {
         let line = profile_line("gpu1");
-        assert!(parse_profiles(&format!("{line}\\n{line}")).unwrap_err().contains("duplicate"));
+        assert!(parse_profiles(&format!("{line}\n{line}")).unwrap_err().contains("duplicate"));
     }
     #[test]
     fn parser_rejects_missing_fields() {
-        assert!(parse_profiles("gpu1\\tNVIDIA").is_err());
+        assert!(parse_profiles("gpu1\tNVIDIA").is_err());
     }
     #[test]
     fn parser_rejects_invalid_vendor_and_ports() {
         assert!(parse_profiles(&profile_line("gpu1").replace("NVIDIA", "OTHER")).is_err());
-        assert!(parse_profiles(&profile_line("gpu1").replace("\\t22\\t", "\\t0\\t")).is_err());
-        assert!(parse_profiles(&profile_line("gpu1").replace("\\t22\\t", "\\tnotaport\\t")).is_err());
+        assert!(parse_profiles(&profile_line("gpu1").replace("\t22\t", "\t0\t")).is_err());
+        assert!(parse_profiles(&profile_line("gpu1").replace("\t22\t", "\tnotaport\t")).is_err());
     }
     #[test]
     fn parser_rejects_unsafe_host_and_user() {
@@ -430,17 +426,13 @@ mod tests {
     }
     #[test]
     fn parser_rejects_empty_input_and_invalid_id() {
-        assert!(parse_profiles("# only comments\\n").is_err());
+        assert!(parse_profiles("# only comments\n").is_err());
         assert!(parse_profiles(&profile_line("-unsafe")).is_err());
     }
     #[test]
     fn render_workspace_is_isolated() {
         assert_eq!(render_workspace("123-456"), "/tmp/gpushift/jobs/123-456");
         assert_ne!(render_workspace("123-456"), render_workspace("123-457"));
-    }
-    #[test]
-    fn quote_escapes_single_quotes() {
-        assert_eq!(quote("a'b"), "'a'\\''b'");
     }
 }
 fn main() {
