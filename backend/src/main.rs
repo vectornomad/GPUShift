@@ -54,14 +54,15 @@ fn load() -> Result<Vec<Profile>, String> {
                 i + 1
             ));
         }
+        if x[0].starts_with('-') { return Err(format!("Line {}: invalid profile ID", i + 1)); }
         let port = x[4]
             .parse::<u16>()
             .map_err(|_| format!("Line {}: invalid port", i + 1))?;
         if port == 0
             || !valid_token(x[0])
             || !valid_token(x[1])
-            || !valid_token(x[3])
-            || !valid_token(x[5])
+            || !valid_token(x[3]) || x[3].starts_with('-')
+            || !valid_token(x[5]) || x[5].starts_with('-')
             || !valid_path(x[6])
             || (!x[7].is_empty() && !valid_token(x[7]))
         {
@@ -112,7 +113,6 @@ fn ssh_args(p: &Profile) -> Vec<String> {
         a.push("-i".into());
         a.push(p.identity.clone());
     }
-    a.push("--".into());
     a.push(format!("{}@{}", p.user, p.host));
     a
 }
@@ -390,8 +390,8 @@ mod tests {
     use super::*;
     #[test]
     fn profile_tokens_reject_unsafe_characters() {
-        for value in ["", "-oProxyCommand=evil", "host name", "host;true", "host\nname"] {
-            assert!(!valid_token(value) || value == "-oProxyCommand=evil");
+        for value in ["", "host name", "host;true", "host\nname"] {
+            assert!(!valid_token(value));
         }
         assert!(valid_token("gpu.example.com"));
     }
