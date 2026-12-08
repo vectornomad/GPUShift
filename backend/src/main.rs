@@ -41,10 +41,13 @@ fn load() -> Result<Vec<Profile>, String> {
     let path = config_path();
     let data =
         fs::read_to_string(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    parse_profiles(&data)
+}
+fn parse_profiles(data: &str) -> Result<Vec<Profile>, String> {
     let mut profiles = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (i, line) in data.lines().enumerate() {
-        if line.is_empty() || line.starts_with('#') {
+        if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
         let x: Vec<&str> = line.split('\t').collect();
@@ -63,7 +66,7 @@ fn load() -> Result<Vec<Profile>, String> {
             || !valid_token(x[1])
             || !valid_token(x[3]) || x[3].starts_with('-')
             || !valid_token(x[5]) || x[5].starts_with('-')
-            || !valid_path(x[6])
+            || !valid_path(x[6]) || x[6].starts_with('-') && x[6] != "-"
             || (!x[7].is_empty() && !valid_token(x[7]))
         {
             return Err(format!("Line {}: invalid profile field", i + 1));
@@ -391,6 +394,44 @@ mod tests {
         let args=ssh_args(&p);
         assert!(args.windows(2).any(|w| w==["-o", "StrictHostKeyChecking=yes"]));
         assert_eq!(args.last().unwrap(), "ubuntu@example.com");
+    }
+    fn profile_line(id: &str) -> String {
+        format!("{id}\\tNVIDIA\\tRTX worker\\tgpu.example.com\\t22\\tubuntu\\t-\\t-")
+            .replace("\\t", "\t")
+    }
+    #[test]
+    fn parser_accepts_valid_profile_and_comments() {
+        let input = format!("# comment\\n{}\\n", profile_line("gpu1"));
+        let profiles = parse_profiles(&input).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "gpu1");
+    }
+    #[test]
+    fn parser_rejects_duplicates() {
+        let line = profile_line("gpu1");
+        assert!(parse_profiles(&format!("{line}\\n{line}")).unwrap_err().contains("duplicate"));
+    }
+    #[test]
+    fn parser_rejects_missing_fields() {
+        assert!(parse_profiles("gpu1\\tNVIDIA").is_err());
+    }
+    #[test]
+    fn parser_rejects_invalid_vendor_and_ports() {
+        assert!(parse_profiles(&profile_line("gpu1").replace("NVIDIA", "OTHER")).is_err());
+        assert!(parse_profiles(&profile_line("gpu1").replace("\\t22\\t", "\\t0\\t")).is_err());
+        assert!(parse_profiles(&profile_line("gpu1").replace("\\t22\\t", "\\tnotaport\\t")).is_err());
+    }
+    #[test]
+    fn parser_rejects_unsafe_host_and_user() {
+        let line = profile_line("gpu1");
+        assert!(parse_profiles(&line.replace("gpu.example.com", "-oProxyCommand")).is_err());
+        assert!(parse_profiles(&line.replace("ubuntu", "-F")).is_err());
+        assert!(parse_profiles(&line.replace("gpu.example.com", "gpu;evil")).is_err());
+    }
+    #[test]
+    fn parser_rejects_empty_input_and_invalid_id() {
+        assert!(parse_profiles("# only comments\\n").is_err());
+        assert!(parse_profiles(&profile_line("-unsafe")).is_err());
     }
     #[test]
     fn render_workspace_is_isolated() {
