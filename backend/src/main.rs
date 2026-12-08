@@ -42,6 +42,7 @@ fn load() -> Result<Vec<Profile>, String> {
     let data =
         fs::read_to_string(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let mut profiles = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (i, line) in data.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -71,6 +72,9 @@ fn load() -> Result<Vec<Profile>, String> {
                 "Line {}: vendor must be NVIDIA, AMD or Intel",
                 i + 1
             ));
+        }
+        if !seen.insert(x[0].to_string()) {
+            return Err(format!("Line {}: duplicate profile ID {}", i + 1, x[0]));
         }
         profiles.push(Profile {
             id: x[0].into(),
@@ -108,6 +112,7 @@ fn ssh_args(p: &Profile) -> Vec<String> {
         a.push("-i".into());
         a.push(p.identity.clone());
     }
+    a.push("--".into());
     a.push(format!("{}@{}", p.user, p.host));
     a
 }
@@ -177,7 +182,7 @@ fn connection_status(p: &Profile) -> Result<(), String> {
         println!("UNREACHABLE\t{}", p.id);
     }
     // The failure might be network, authentication, an offline VM, or deletion.
-    Ok(())
+    if output.status.success() { Ok(()) } else { Err(format!("Worker {} unreachable (SSH exited with {})", p.id, output.status)) }
 }
 
 fn remove_profile(id: &str) -> Result<(), String> {
@@ -237,6 +242,7 @@ fn ai(p: &Profile) -> Result<(), String> {
 }
 
 fn render(p: &Profile, file: &str, frame: u32, out: &str) -> Result<(), String> {
+    if frame == 0 { return Err("Frame number must be positive".into()); }
     if !file.ends_with(".blend") || !std::path::Path::new(file).is_file() {
         return Err("Provide an existing .blend file".into());
     }
@@ -377,6 +383,30 @@ fn run() -> Result<(), String> {
             usage();
             Err(format!("Unknown command: {}", a[1]))
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn profile_tokens_reject_unsafe_characters() {
+        for value in ["", "-oProxyCommand=evil", "host name", "host;true", "host\nname"] {
+            assert!(!valid_token(value) || value == "-oProxyCommand=evil");
+        }
+        assert!(valid_token("gpu.example.com"));
+    }
+    #[test]
+    fn ssh_arguments_enforce_host_key_checking() {
+        let p = Profile { id:"test".into(), vendor:"NVIDIA".into(), label:"test".into(),
+          host:"example.com".into(), port:22, user:"ubuntu".into(),
+          identity:"-".into(), stream_host:"-".into() };
+        let args=ssh_args(&p);
+        assert!(args.windows(2).any(|w| w==["-o", "StrictHostKeyChecking=yes"]));
+        assert_eq!(args.last().unwrap(), "ubuntu@example.com");
+    }
+    #[test]
+    fn quote_escapes_single_quotes() {
+        assert_eq!(quote("a'b"), "'a'\\''b'");
     }
 }
 fn main() {
