@@ -10,6 +10,7 @@
 - Upload `.blend` via SCP, render one frame on a remote Blender instance, download the output directory.
 - Opens installed Moonlight client for a separately configured Sunshine host.
 - SSH host-key verification enabled and batch-only login.
+- Honest failure handling: distinct exit codes (`0` ok, `1` usage/config, `2` unreachable or dropped mid-job, `3` remote command failed, `4` SSH rejected), diagnostics on stderr, bounded connect and keepalive timeouts. Covered by 13 automated tests against a throwaway SSH server. See [docs/RELIABILITY.md](docs/RELIABILITY.md).
 
 ## Not implemented yet
 - Automatic provisioning, pricing and billing, idle shutdown, provider-account integrations, model transfer/cache, latency measurements, connection health background monitoring, multiple parallel jobs, true seamless routing of macOS apps or Metal device replacement.
@@ -57,6 +58,18 @@ gpushift probe nvidia-demo
 gpushift ai nvidia-demo
 gpushift render nvidia-demo "$HOME/Desktop/test.blend" 1 "$HOME/Desktop/gpushift-renders"
 gpushift stream nvidia-demo
+
+# In scripts, trust the exit code: render only runs if the worker answers.
+gpushift status nvidia-demo && gpushift render nvidia-demo scene.blend 1 out/
+```
+
+Environment: `GPUSHIFT_CONNECT_TIMEOUT` (seconds, default 10), `GPUSHIFT_KNOWN_HOSTS` (dedicated known_hosts file; host-key checking is never disabled).
+
+## Tests
+
+```bash
+cd backend && cargo test --test reliability     # needs OpenSSH client + server installed
+./scripts/reliability-demo.sh                   # terminal walkthrough of failure handling
 ```
 
 ## Gaming prerequisites
