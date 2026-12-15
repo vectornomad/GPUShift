@@ -2,7 +2,6 @@
 //! No third party crates. Does not pretend remote GPUs are native Metal devices.
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Command, Stdio},
     time::Instant,
@@ -73,9 +72,13 @@ fn load() -> Result<Vec<Profile>, String> {
     let path = config_path();
     let data =
         fs::read_to_string(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    parse_profiles(&data)
+}
+fn parse_profiles(data: &str) -> Result<Vec<Profile>, String> {
     let mut profiles = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (i, line) in data.lines().enumerate() {
-        if line.is_empty() || line.starts_with('#') {
+        if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
         let x: Vec<&str> = line.split('\t').collect();
@@ -85,15 +88,16 @@ fn load() -> Result<Vec<Profile>, String> {
                 i + 1
             ));
         }
+        if x[0].starts_with('-') { return Err(format!("Line {}: invalid profile ID", i + 1)); }
         let port = x[4]
             .parse::<u16>()
             .map_err(|_| format!("Line {}: invalid port", i + 1))?;
         if port == 0
             || !valid_token(x[0])
             || !valid_token(x[1])
-            || !valid_token(x[3])
-            || !valid_token(x[5])
-            || !valid_path(x[6])
+            || !valid_token(x[3]) || x[3].starts_with('-')
+            || !valid_token(x[5]) || x[5].starts_with('-')
+            || !valid_path(x[6]) || x[6].starts_with('-') && x[6] != "-"
             || (!x[7].is_empty() && !valid_token(x[7]))
         {
             return Err(format!("Line {}: invalid profile field", i + 1));
@@ -103,6 +107,9 @@ fn load() -> Result<Vec<Profile>, String> {
                 "Line {}: vendor must be NVIDIA, AMD or Intel",
                 i + 1
             ));
+        }
+        if !seen.insert(x[0].to_string()) {
+            return Err(format!("Line {}: duplicate profile ID {}", i + 1, x[0]));
         }
         profiles.push(Profile {
             id: x[0].into(),
@@ -228,87 +235,17 @@ fn classify(stderr: &str, p: &Profile) -> Option<Diagnosis> {
     }
     None
 }
-
-/// Run ssh or scp. stdout passes straight through (live output); stderr is
-/// echoed live AND captured so failures can be diagnosed.
-fn run_transport(program: &str, args: &[String], p: &Profile, quiet_stdout: bool)
-    -> Result<(), Fail>
-{
-    let timeout = connect_timeout()?;
-    let started = Instant::now();
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(if quiet_stdout { Stdio::null() } else { Stdio::inherit() })
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Fail::from(format!("Could not run {program}: {e}. Is OpenSSH installed?")))?;
-    let mut captured = String::new();
-    if let Some(err) = child.stderr.take() {
-        for line in BufReader::new(err).lines().map_while(Result::ok) {
-            if !quiet_stdout {
-                eprintln!("{line}");
-            }
-            captured.push_str(&line);
-            captured.push('\n');
-        }
+fn scp(p: &Profile, src: &str, dst: &str, download: bool, remote_path: &str) -> Result<(), String> {
+    let mut args = vec![
+        "-o".into(), "BatchMode=yes".into(),
+        "-o".into(), "StrictHostKeyChecking=yes".into(),
+        "-P".into(), p.port.to_string(),
+    ];
+    if p.identity != "-" && !p.identity.is_empty() {
+        args.push("-i".into());
+        args.push(p.identity.clone());
     }
-    let status = child.wait().map_err(|e| Fail::from(format!("{program}: {e}")))?;
-    if status.success() {
-        return Ok(());
-    }
-    let elapsed = started.elapsed();
-    let exit = status.code().map_or("killed by signal".into(), |c| c.to_string());
-    // ssh reserves 255 for its own errors; scp reports them through stderr.
-    let transport_error = program == "scp" || status.code() == Some(255);
-    let diagnosis = if transport_error { classify(&captured, p) } else { None };
-    let (code, headline, hint) = match diagnosis {
-        Some(d) => {
-            let label = if d.code == EXIT_UNREACHABLE { "worker unreachable" } else { "worker rejected connection" };
-            (d.code, format!("{label} ({})", d.reason), d.hint)
-        }
-        None if program == "ssh" && status.code() == Some(255) => (
-            EXIT_UNREACHABLE,
-            "worker unreachable (unrecognised SSH error)".into(),
-            "See the ssh line above. Run `ssh -v` with the same host and port for detail.".into(),
-        ),
-        None => (
-            EXIT_REMOTE_FAILED,
-            format!("remote command failed (exit {exit})"),
-            "The worker was reached; the command itself failed. See its output above.".into(),
-        ),
-    };
-    let last_error = captured.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("(none)");
-    Err(Fail {
-        code,
-        message: format!(
-            "{headline}\n  profile:  {}\n  target:   {}@{}:{}\n  timeout:  {timeout}s\n  elapsed:  {:.2}s\n  {program}:{}{last_error}\n  hint:     {hint}",
-            p.id, p.user, p.host, p.port,
-            elapsed.as_secs_f64(),
-            " ".repeat(10usize.saturating_sub(program.len() + 1)),
-        ),
-    })
-}
-fn ssh(p: &Profile, remote: &str) -> Result<(), Fail> {
-    let mut args = ssh_args(p, connect_timeout()?);
-    args.push(remote.into());
-    run_transport("ssh", &args, p, false)
-}
-fn scp(p: &Profile, src: &str, dst: &str, download: bool) -> Result<(), Fail> {
-    let mut args = common_ssh_opts(p, connect_timeout()?);
-    args.push("-P".into());
-    args.push(p.port.to_string());
-    // scp's remote syntax requires care: user-controlled remote paths are intentionally not accepted.
-    let remote = format!(
-        "{}@{}:{}",
-        p.user,
-        p.host,
-        if download {
-            "/tmp/gpushift/output/"
-        } else {
-            "/tmp/gpushift/input.blend"
-        }
-    );
+    let remote = format!("{}@{}:{}", p.user, p.host, remote_path);
     if download {
         args.push("-r".into());
         args.push(remote);
@@ -317,7 +254,12 @@ fn scp(p: &Profile, src: &str, dst: &str, download: bool) -> Result<(), Fail> {
         args.push(src.into());
         args.push(remote);
     }
-    run_transport("scp", &args, p, false)
+    let status = Command::new("scp").args(args).status()
+        .map_err(|e| format!("scp: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("SCP exited with {status}")) }
+}
+fn render_workspace(job: &str) -> String {
+    format!("/tmp/gpushift/jobs/{job}")
 }
 /// One-line machine-readable verdict on stdout, diagnostics on stderr,
 /// and an exit code that matches the verdict. Never reports success for a
@@ -341,6 +283,8 @@ fn connection_status(p: &Profile) -> Result<(), Fail> {
             Err(f)
         }
     }
+    // The failure might be network, authentication, an offline VM, or deletion.
+    if output.status.success() { Ok(()) } else { Err(format!("Worker {} unreachable (SSH exited with {})", p.id, output.status)) }
 }
 
 fn remove_profile(id: &str) -> Result<(), Fail> {
@@ -400,21 +344,27 @@ fn ai(p: &Profile) -> Result<(), Fail> {
 }
 
 fn render(p: &Profile, file: &str, frame: u32, out: &str) -> Result<(), Fail> {
+fn render(p: &Profile, file: &str, frame: u32, out: &str) -> Result<(), String> {
+    if frame == 0 { return Err("Frame number must be positive".into()); }
     if !file.ends_with(".blend") || !std::path::Path::new(file).is_file() {
         return Err("Provide an existing .blend file".into());
     }
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    ssh(
-        p,
-        "mkdir -p /tmp/gpushift/output && rm -f /tmp/gpushift/output/frame_*",
-    )?;
-    scp(p, file, "", false)?;
-    let remote = format!(
-        "blender -b /tmp/gpushift/input.blend -o /tmp/gpushift/output/frame_##### -f {frame}"
-    );
-    ssh(p, &remote)?;
-    scp(p, "", out, true)?;
-    println!("Render transferred to {out}");
+    // Unique per invocation; no shared output deletion and no user-supplied remote paths.
+    let job = format!("{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?.as_nanos());
+    let workspace = render_workspace(&job);
+    ssh(p, &format!("mkdir -p {workspace}/output"))?;
+    scp(p, file, "", false, &format!("{workspace}/input.blend"))?;
+    ssh(p, &format!("blender -b {workspace}/input.blend -o {workspace}/output/frame_##### -f {frame}"))?;
+    scp(p, "", out, true, &format!("{workspace}/output/"))?;
+    let local_output = std::path::Path::new(out).join("output");
+    let has_render = fs::read_dir(&local_output)
+        .map_err(|e| format!("Render output missing: {e}"))?
+        .filter_map(Result::ok).any(|e| e.path().is_file());
+    if !has_render { return Err("No rendered files were downloaded".into()); }
+    println!("Render transferred to {}", local_output.display());
     Ok(())
 }
 fn stream(p: &Profile) -> Result<(), Fail> {
@@ -540,6 +490,68 @@ fn run() -> Result<(), Fail> {
             usage();
             Err(format!("Unknown command: {}", a[1]).into())
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn profile_tokens_reject_unsafe_characters() {
+        for value in ["", "host name", "host;true", "host\nname"] {
+            assert!(!valid_token(value));
+        }
+        assert!(valid_token("gpu.example.com"));
+    }
+    #[test]
+    fn ssh_arguments_enforce_host_key_checking() {
+        let p = Profile { id:"test".into(), vendor:"NVIDIA".into(), label:"test".into(),
+          host:"example.com".into(), port:22, user:"ubuntu".into(),
+          identity:"-".into(), stream_host:"-".into() };
+        let args=ssh_args(&p);
+        assert!(args.windows(2).any(|w| w==["-o", "StrictHostKeyChecking=yes"]));
+        assert_eq!(args.last().unwrap(), "ubuntu@example.com");
+    }
+    fn profile_line(id: &str) -> String {
+        format!("{id}\tNVIDIA\tRTX worker\tgpu.example.com\t22\tubuntu\t-\t-")
+    }
+    #[test]
+    fn parser_accepts_valid_profile_and_comments() {
+        let input = format!("# comment\n{}\n", profile_line("gpu1"));
+        let profiles = parse_profiles(&input).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "gpu1");
+    }
+    #[test]
+    fn parser_rejects_duplicates() {
+        let line = profile_line("gpu1");
+        assert!(parse_profiles(&format!("{line}\n{line}")).unwrap_err().contains("duplicate"));
+    }
+    #[test]
+    fn parser_rejects_missing_fields() {
+        assert!(parse_profiles("gpu1\tNVIDIA").is_err());
+    }
+    #[test]
+    fn parser_rejects_invalid_vendor_and_ports() {
+        assert!(parse_profiles(&profile_line("gpu1").replace("NVIDIA", "OTHER")).is_err());
+        assert!(parse_profiles(&profile_line("gpu1").replace("\t22\t", "\t0\t")).is_err());
+        assert!(parse_profiles(&profile_line("gpu1").replace("\t22\t", "\tnotaport\t")).is_err());
+    }
+    #[test]
+    fn parser_rejects_unsafe_host_and_user() {
+        let line = profile_line("gpu1");
+        assert!(parse_profiles(&line.replace("gpu.example.com", "-oProxyCommand")).is_err());
+        assert!(parse_profiles(&line.replace("ubuntu", "-F")).is_err());
+        assert!(parse_profiles(&line.replace("gpu.example.com", "gpu;evil")).is_err());
+    }
+    #[test]
+    fn parser_rejects_empty_input_and_invalid_id() {
+        assert!(parse_profiles("# only comments\n").is_err());
+        assert!(parse_profiles(&profile_line("-unsafe")).is_err());
+    }
+    #[test]
+    fn render_workspace_is_isolated() {
+        assert_eq!(render_workspace("123-456"), "/tmp/gpushift/jobs/123-456");
+        assert_ne!(render_workspace("123-456"), render_workspace("123-457"));
     }
 }
 fn main() {
