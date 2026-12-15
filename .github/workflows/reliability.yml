@@ -1,0 +1,31 @@
+name: reliability
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  cli-failure-handling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenSSH client and server (for the throwaway test worker)
+        run: sudo apt-get update && sudo apt-get install -y openssh-client openssh-server
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Reliability tests
+        # Fail rather than skip if sshd-based scenarios can't run.
+        env:
+          GPUSHIFT_REQUIRE_SSHD: "1"
+        run: cargo test --locked --test reliability -- --nocapture
+
+      - name: Failure demo (shown in the job log)
+        working-directory: .
+        run: ./scripts/reliability-demo.sh

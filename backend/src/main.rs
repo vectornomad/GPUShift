@@ -4,7 +4,41 @@ use std::{
     env, fs,
     path::PathBuf,
     process::{Command, Stdio},
+    time::Instant,
 };
+
+// ---------------------------------------------------------------------------
+// Exit-code contract (see docs/RELIABILITY.md). Automation depends on these
+// values, so they must never change meaning.
+// ---------------------------------------------------------------------------
+const EXIT_OK: i32 = 0;
+/// Bad arguments, bad config, unknown profile, local tool missing.
+const EXIT_USAGE: i32 = 1;
+/// Worker could not be reached, or the connection dropped mid-job.
+const EXIT_UNREACHABLE: i32 = 2;
+/// Worker was reached, but the remote command (or transfer) failed.
+const EXIT_REMOTE_FAILED: i32 = 3;
+/// Worker answered, but SSH refused us (authentication or host key).
+const EXIT_REJECTED: i32 = 4;
+
+const DEFAULT_CONNECT_TIMEOUT: u64 = 10;
+
+/// A failure with the process exit code it maps to.
+#[derive(Debug)]
+struct Fail {
+    code: i32,
+    message: String,
+}
+impl From<String> for Fail {
+    fn from(message: String) -> Self {
+        Fail { code: EXIT_USAGE, message }
+    }
+}
+impl From<&str> for Fail {
+    fn from(message: &str) -> Self {
+        Fail { code: EXIT_USAGE, message: message.into() }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Profile {
@@ -98,36 +132,108 @@ fn selected<'a>(p: &'a [Profile], id: &str) -> Result<&'a Profile, String> {
         .find(|x| x.id == id)
         .ok_or_else(|| format!("Unknown profile: {id}"))
 }
-fn ssh_args(p: &Profile) -> Vec<String> {
-    let mut a = vec![
+/// Seconds SSH may spend connecting and exchanging banners before giving up.
+/// Override with GPUSHIFT_CONNECT_TIMEOUT (1-300).
+fn connect_timeout() -> Result<u64, Fail> {
+    match env::var("GPUSHIFT_CONNECT_TIMEOUT") {
+        Err(_) => Ok(DEFAULT_CONNECT_TIMEOUT),
+        Ok(v) => match v.parse::<u64>() {
+            Ok(n) if (1..=300).contains(&n) => Ok(n),
+            _ => Err("GPUSHIFT_CONNECT_TIMEOUT must be a whole number of seconds from 1 to 300".into()),
+        },
+    }
+}
+/// Options shared by ssh and scp. Host-key checking stays strict.
+fn common_ssh_opts(p: &Profile, timeout: u64) -> Vec<String> {
+    let mut a: Vec<String> = vec![
         "-o".into(),
         "BatchMode=yes".into(),
         "-o".into(),
-        "ConnectTimeout=10".into(),
+        format!("ConnectTimeout={timeout}"),
         "-o".into(),
         "StrictHostKeyChecking=yes".into(),
-        "-p".into(),
-        p.port.to_string(),
+        // Detect a worker that vanishes mid-job instead of hanging forever.
+        "-o".into(),
+        "ServerAliveInterval=5".into(),
+        "-o".into(),
+        "ServerAliveCountMax=3".into(),
     ];
+    // Optional dedicated known_hosts file (useful for per-project trust and tests).
+    if let Ok(k) = env::var("GPUSHIFT_KNOWN_HOSTS") {
+        if valid_path(&k) {
+            a.push("-o".into());
+            a.push(format!("UserKnownHostsFile={k}"));
+        }
+    }
     if !p.identity.is_empty() && p.identity != "-" {
         a.push("-i".into());
         a.push(p.identity.clone());
     }
+    a
+}
+fn ssh_args(p: &Profile, timeout: u64) -> Vec<String> {
+    let mut a = common_ssh_opts(p, timeout);
+    a.push("-p".into());
+    a.push(p.port.to_string());
     a.push(format!("{}@{}", p.user, p.host));
     a
 }
-fn ssh(p: &Profile, remote: &str) -> Result<(), String> {
-    let mut args = ssh_args(p);
-    args.push(remote.into());
-    let status = Command::new("ssh")
-        .args(&args)
-        .status()
-        .map_err(|e| format!("ssh: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("SSH exited with {status}"))
+
+/// What went wrong at the SSH layer, worked out from ssh's own error text.
+struct Diagnosis {
+    code: i32,
+    reason: &'static str,
+    hint: String,
+}
+fn classify(stderr: &str, p: &Profile) -> Option<Diagnosis> {
+    let e = stderr.to_ascii_lowercase();
+    let d = |code, reason, hint: String| Some(Diagnosis { code, reason, hint });
+    if e.contains("host key verification failed")
+        || e.contains("remote host identification has changed")
+    {
+        return d(EXIT_REJECTED, "host key not trusted",
+            format!("Verify the worker's fingerprint, then add it to known_hosts (ssh -p {} {}@{} once, interactively). Never disable host-key checking.", p.port, p.user, p.host));
     }
+    if e.contains("permission denied") || e.contains("too many authentication failures") {
+        return d(EXIT_REJECTED, "authentication failed",
+            format!("Check the user ({}) and key path ({}) in the profile, and that the key is in the worker's authorized_keys.", p.user, p.identity));
+    }
+    if e.contains("could not resolve hostname") || e.contains("name or service not known") {
+        return d(EXIT_UNREACHABLE, "host name did not resolve",
+            format!("Check the host field ({}). Provider IPs often change after a restart.", p.host));
+    }
+    if e.contains("connection refused") {
+        return d(EXIT_UNREACHABLE, "connection refused",
+            format!("Nothing is accepting SSH on port {}. Is the instance running, and is the port mapping current?", p.port));
+    }
+    if e.contains("banner exchange") {
+        return d(EXIT_UNREACHABLE, "no SSH response from worker",
+            "A TCP connection opened but SSH never answered. The instance may be booting, overloaded, or behind a broken port forward.".into());
+    }
+    if e.contains("not responding") {
+        // ServerAlive keepalives went unanswered after the session started.
+        return d(EXIT_UNREACHABLE, "connection lost (worker stopped responding)",
+            "The worker froze or its network dropped mid-session. Any remote job may be incomplete; do not trust partial output.".into());
+    }
+    if e.contains("timed out") || e.contains("timeout") {
+        return d(EXIT_UNREACHABLE, "connection timed out",
+            "No reply at all. Check that the instance is running and that a firewall or security group allows your IP.".into());
+    }
+    if e.contains("network is unreachable") || e.contains("no route to host") {
+        return d(EXIT_UNREACHABLE, "no network route to worker",
+            "Check your own network/VPN, then the worker's address.".into());
+    }
+    if e.contains("connection reset")
+        || e.contains("connection closed")
+        || e.contains("closed by remote host")
+        || e.contains("broken pipe")
+        || e.contains("not responding")
+        || e.contains("lost connection")
+    {
+        return d(EXIT_UNREACHABLE, "connection lost",
+            "The connection dropped. Any remote job may be incomplete; do not trust partial output. Check whether the instance was stopped, preempted, or ran out of memory.".into());
+    }
+    None
 }
 fn scp(p: &Profile, src: &str, dst: &str, download: bool, remote_path: &str) -> Result<(), String> {
     let mut args = vec![
@@ -155,21 +261,33 @@ fn scp(p: &Profile, src: &str, dst: &str, download: bool, remote_path: &str) -> 
 fn render_workspace(job: &str) -> String {
     format!("/tmp/gpushift/jobs/{job}")
 }
-fn connection_status(p: &Profile) -> Result<(), String> {
-    let mut args = ssh_args(p);
+/// One-line machine-readable verdict on stdout, diagnostics on stderr,
+/// and an exit code that matches the verdict. Never reports success for a
+/// worker it could not use.
+fn connection_status(p: &Profile) -> Result<(), Fail> {
+    let mut args = ssh_args(p, connect_timeout()?);
     args.push("true".into());
-    let output = Command::new("ssh").args(args).output()
-        .map_err(|e| format!("Could not invoke SSH: {e}"))?;
-    if output.status.success() {
-        println!("REACHABLE\t{}", p.id);
-    } else {
-        println!("UNREACHABLE\t{}", p.id);
+    match run_transport("ssh", &args, p, true) {
+        Ok(()) => {
+            println!("REACHABLE\t{}", p.id);
+            Ok(())
+        }
+        Err(f) => {
+            // The failure might be network, authentication, an offline VM, or deletion.
+            let verdict = match f.code {
+                EXIT_REJECTED => "REJECTED",
+                EXIT_UNREACHABLE => "UNREACHABLE",
+                _ => "ERROR",
+            };
+            println!("{verdict}\t{}", p.id);
+            Err(f)
+        }
     }
     // The failure might be network, authentication, an offline VM, or deletion.
     if output.status.success() { Ok(()) } else { Err(format!("Worker {} unreachable (SSH exited with {})", p.id, output.status)) }
 }
 
-fn remove_profile(id: &str) -> Result<(), String> {
+fn remove_profile(id: &str) -> Result<(), Fail> {
     // Removes only the local TSV entry; does NOT destroy or stop a cloud instance.
     let path = config_path();
     let contents = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -180,7 +298,7 @@ fn remove_profile(id: &str) -> Result<(), String> {
         !matches
     }).collect();
     if found != 1 {
-        return Err(format!("Expected one profile named {id}, found {found}; no changes made"));
+        return Err(format!("Expected one profile named {id}, found {found}; no changes made").into());
     }
     let backup = path.with_extension("tsv.bak");
     fs::copy(&path, &backup).map_err(|e| format!("Backup failed: {e}"))?;
@@ -192,7 +310,7 @@ fn remove_profile(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn probe(p: &Profile) -> Result<(), String> {
+fn probe(p: &Profile) -> Result<(), Fail> {
     let cmd = match p.vendor.as_str() {
         "NVIDIA" => {
             "nvidia-smi --query-gpu=name,memory.total,utilization.gpu --format=csv,noheader"
@@ -202,7 +320,7 @@ fn probe(p: &Profile) -> Result<(), String> {
     };
     ssh(p, cmd)
 }
-fn telemetry(p: &Profile) -> Result<(), String> {
+fn telemetry(p: &Profile) -> Result<(), Fail> {
     let cmd = match p.vendor.as_str() {
         "NVIDIA" => "nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits",
         "AMD" => "rocm-smi --showproductname --showuse --showmemuse --showtemp --showpower",
@@ -211,7 +329,7 @@ fn telemetry(p: &Profile) -> Result<(), String> {
     };
     ssh(p, cmd)
 }
-fn ai(p: &Profile) -> Result<(), String> {
+fn ai(p: &Profile) -> Result<(), Fail> {
     // Noninteractive SSH does not activate the container's login environment.
     // Probe common interpreter paths without assuming all providers use Vast.ai's venv.
     let cmd = r#"for py in /venv/main/bin/python /opt/venv/bin/python python3 python; do
@@ -225,6 +343,7 @@ fn ai(p: &Profile) -> Result<(), String> {
     ssh(p, cmd)
 }
 
+fn render(p: &Profile, file: &str, frame: u32, out: &str) -> Result<(), Fail> {
 fn render(p: &Profile, file: &str, frame: u32, out: &str) -> Result<(), String> {
     if frame == 0 { return Err("Frame number must be positive".into()); }
     if !file.ends_with(".blend") || !std::path::Path::new(file).is_file() {
@@ -248,7 +367,7 @@ fn render(p: &Profile, file: &str, frame: u32, out: &str) -> Result<(), String> 
     println!("Render transferred to {}", local_output.display());
     Ok(())
 }
-fn stream(p: &Profile) -> Result<(), String> {
+fn stream(p: &Profile) -> Result<(), Fail> {
     if p.stream_host.is_empty() || p.stream_host == "-" {
         return Err("No stream_host configured for this profile".into());
     }
@@ -264,11 +383,11 @@ fn stream(p: &Profile) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(format!("Moonlight launch failed: {status}"))
+        Err(format!("Moonlight launch failed: {status}").into())
     }
 }
 fn usage() {
-    eprintln!("GPUShift CLI\n  gpushift list\n  gpushift status <id>\n  gpushift remove <id> --yes\n  gpushift probe <id>\n  gpushift telemetry <id>\n  gpushift ai <id>\n  gpushift render <id> <file.blend> <frame> <output-directory>\n  gpushift stream <id>\n  gpushift doctor\n  gpushift vast offers\n  gpushift vast instances\nProfiles: $GPUSHIFT_PROFILES or ~/.config/gpushift/profiles.tsv");
+    eprintln!("GPUShift CLI\n  gpushift list\n  gpushift status <id>\n  gpushift remove <id> --yes\n  gpushift probe <id>\n  gpushift telemetry <id>\n  gpushift ai <id>\n  gpushift render <id> <file.blend> <frame> <output-directory>\n  gpushift stream <id>\n  gpushift doctor\n  gpushift vast offers\n  gpushift vast instances\nProfiles: $GPUSHIFT_PROFILES or ~/.config/gpushift/profiles.tsv\nExit codes: 0 ok, 1 usage/config error, 2 worker unreachable or connection lost,\n            3 remote command failed, 4 worker rejected SSH (auth or host key)\nEnv: GPUSHIFT_CONNECT_TIMEOUT (seconds, default 10), GPUSHIFT_KNOWN_HOSTS (known_hosts file)");
 }
 // Read-only Vast.ai discovery, delegated to the official Vast.ai CLI.
 // Never pass credentials through GPUShift config or CLI arguments.
@@ -286,7 +405,7 @@ fn vast_binary() -> PathBuf {
     }
     PathBuf::from("vastai")
 }
-fn vast_command(args: &[String]) -> Result<(), String> {
+fn vast_command(args: &[String]) -> Result<(), Fail> {
     let subcommand = args.get(2).map(|s| s.as_str()).unwrap_or("");
     let flags: Vec<&str> = match subcommand {
         "offers" => vec!["search", "offers", "num_gpus=1 rentable=true", "--limit", "10"],
@@ -299,10 +418,10 @@ fn vast_command(args: &[String]) -> Result<(), String> {
     let status = Command::new(vast_binary()).args(flags).status()
         .map_err(|e| format!("Vast.ai CLI unavailable ({e}). Install from https://cloud.vast.ai/cli/ then run `vastai set api-key` locally."))?;
     if status.success() { Ok(()) }
-    else { Err(format!("Vast.ai command exited with {status}")) }
+    else { Err(format!("Vast.ai command exited with {status}").into()) }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Fail> {
     let a: Vec<String> = env::args().collect();
     if a.len() < 2 {
         usage();
@@ -369,7 +488,7 @@ fn run() -> Result<(), String> {
         }
         _ => {
             usage();
-            Err(format!("Unknown command: {}", a[1]))
+            Err(format!("Unknown command: {}", a[1]).into())
         }
     }
 }
@@ -436,8 +555,13 @@ mod tests {
     }
 }
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("GPUShift error: {e}");
-        std::process::exit(1)
-    }
+    let code = match run() {
+        Ok(()) => EXIT_OK,
+        Err(f) => {
+            eprintln!("GPUShift error: {}", f.message);
+            f.code
+        }
+    };
+    let _ = std::io::stdout().flush();
+    std::process::exit(code)
 }
