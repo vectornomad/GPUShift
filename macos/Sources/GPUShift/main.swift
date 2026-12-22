@@ -180,10 +180,14 @@ struct GPUProfile: Identifiable, Hashable {
             stdout + (stderr.isEmpty ? "" : "\n" + stderr)
             + "\nExit code: \(process.terminationStatus)"
           if command == "status" {
-            if process.terminationStatus != 0 { self.connectionState = "Check failed" }
-            else if stdout.hasPrefix("REACHABLE\t") { self.connectionState = "Reachable" }
-            else if stdout.hasPrefix("UNREACHABLE\t") { self.connectionState = "Unreachable (not necessarily deleted)" }
-            else { self.connectionState = "Unknown" }
+            // Exit codes: 0 ok, 1 usage/config, 2 unreachable, 3 remote failed, 4 rejected.
+            switch process.terminationStatus {
+            case 0 where stdout.hasPrefix("REACHABLE\t"): self.connectionState = "Reachable"
+            case 2: self.connectionState = "Unreachable (not necessarily deleted)"
+            case 4: self.connectionState = "Rejected (check SSH key or host key)"
+            case 1: self.connectionState = "Check failed (configuration error)"
+            default: self.connectionState = "Unknown"
+            }
           }
           self.busy = false
         }
