@@ -93,7 +93,7 @@ The healthy control matters. It shows the tests can tell success from failure, r
 
 - A remote command that itself exits 255 is treated as a connection failure. That is SSH's protocol, not something GPUShift can distinguish.
 - The macOS app was updated to read the new exit codes. It has not been compiled in this Linux environment yet.
-- The render upload test writes to `/tmp/gpushift/` on the machine running the tests, because GPUShift's remote paths are fixed and the test worker is local.
+- The render upload test writes a job folder under `/tmp/gpushift/jobs/` on the machine running the tests, because the test worker is local. The test deletes it afterwards.
 
 ## Next
 

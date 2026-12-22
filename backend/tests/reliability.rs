@@ -70,7 +70,11 @@ impl Run {
     }
     fn assert_stderr_has(&self, needles: &[&str]) {
         for n in needles {
-            assert!(self.stderr.contains(n), "stderr missing {n:?}\n{}", self.show());
+            assert!(
+                self.stderr.contains(n),
+                "stderr missing {n:?}\n{}",
+                self.show()
+            );
         }
     }
 }
@@ -104,7 +108,11 @@ fn profile(id: &str, host: &str, port: u16, user: &str, key: &str) -> String {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 fn current_user() -> String {
@@ -113,10 +121,14 @@ fn current_user() -> String {
 }
 
 fn find_sshd() -> Option<PathBuf> {
-    ["/usr/sbin/sshd", "/usr/local/sbin/sshd", "/opt/homebrew/sbin/sshd"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
+    [
+        "/usr/sbin/sshd",
+        "/usr/local/sbin/sshd",
+        "/opt/homebrew/sbin/sshd",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
 }
 
 /// Returns None (and the test returns early) when sshd is unavailable,
@@ -212,20 +224,38 @@ impl Sshd {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let s = Sshd { child, dir, port, client_key, known_hosts };
+        let s = Sshd {
+            child,
+            dir,
+            port,
+            client_key,
+            known_hosts,
+        };
         // Wait until it accepts connections.
         let deadline = Instant::now() + Duration::from_secs(10);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "sshd did not start on port {port}");
+            assert!(
+                Instant::now() < deadline,
+                "sshd did not start on port {port}"
+            );
             thread::sleep(Duration::from_millis(50));
         }
         Some(s)
     }
     fn profile(&self) -> String {
-        profile("worker", "127.0.0.1", self.port, &current_user(), &self.client_key.display().to_string())
+        profile(
+            "worker",
+            "127.0.0.1",
+            self.port,
+            &current_user(),
+            &self.client_key.display().to_string(),
+        )
     }
     fn env(&self) -> Vec<(&'static str, String)> {
-        vec![("GPUSHIFT_KNOWN_HOSTS", self.known_hosts.display().to_string())]
+        vec![(
+            "GPUSHIFT_KNOWN_HOSTS",
+            self.known_hosts.display().to_string(),
+        )]
     }
     fn run(&self, args: &[&str], extra: &[(&str, &str)]) -> Run {
         let env = self.env();
@@ -263,7 +293,11 @@ fn healthy_worker_status_succeeds() {
 fn connection_refused_fails_fast_with_exit_2() {
     // Bind then release a port so nothing is listening on it.
     let port = free_port();
-    let r = gpushift(&profile("dead", "127.0.0.1", port, "tester", "-"), &["status", "dead"], &[]);
+    let r = gpushift(
+        &profile("dead", "127.0.0.1", port, "tester", "-"),
+        &["status", "dead"],
+        &[],
+    );
     assert_eq!(r.code, EXIT_UNREACHABLE, "{}", r.show());
     assert_eq!(r.stdout.trim(), "UNREACHABLE\tdead", "{}", r.show());
     r.assert_no_success_line();
@@ -275,7 +309,11 @@ fn connection_refused_fails_fast_with_exit_2() {
         "elapsed:",
         "hint:",
     ]);
-    assert!(r.elapsed < Duration::from_secs(5), "refused should fail fast\n{}", r.show());
+    assert!(
+        r.elapsed < Duration::from_secs(5),
+        "refused should fail fast\n{}",
+        r.show()
+    );
 }
 
 #[test]
@@ -289,14 +327,26 @@ fn unroutable_host_times_out_within_limit() {
     );
     assert_eq!(r.code, EXIT_UNREACHABLE, "{}", r.show());
     r.assert_no_success_line();
-    r.assert_stderr_has(&["worker unreachable", "target:   tester@192.0.2.1:22", "timeout:  2s"]);
-    assert!(r.elapsed < Duration::from_secs(8), "must respect the 2s timeout\n{}", r.show());
+    r.assert_stderr_has(&[
+        "worker unreachable",
+        "target:   tester@192.0.2.1:22",
+        "timeout:  2s",
+    ]);
+    assert!(
+        r.elapsed < Duration::from_secs(8),
+        "must respect the 2s timeout\n{}",
+        r.show()
+    );
 }
 
 #[test]
 fn unresolvable_host_name_exits_2() {
     // .invalid is reserved and guaranteed never to resolve (RFC 2606).
-    let r = gpushift(&profile("typo", "gpu.gpushift-test.invalid", 22, "tester", "-"), &["status", "typo"], &[]);
+    let r = gpushift(
+        &profile("typo", "gpu.gpushift-test.invalid", 22, "tester", "-"),
+        &["status", "typo"],
+        &[],
+    );
     assert_eq!(r.code, EXIT_UNREACHABLE, "{}", r.show());
     r.assert_no_success_line();
     r.assert_stderr_has(&["host name did not resolve", "Check the host field"]);
@@ -340,7 +390,11 @@ fn worker_that_drops_during_handshake_exits_2() {
             drop(s);
         }
     });
-    let r = gpushift(&profile("flaky", "127.0.0.1", port, "tester", "-"), &["probe", "flaky"], &[]);
+    let r = gpushift(
+        &profile("flaky", "127.0.0.1", port, "tester", "-"),
+        &["probe", "flaky"],
+        &[],
+    );
     assert_eq!(r.code, EXIT_UNREACHABLE, "{}", r.show());
     r.assert_stderr_has(&["worker unreachable", "target:   tester@127.0.0.1"]);
 }
@@ -353,10 +407,16 @@ fn worker_that_drops_during_handshake_exits_2() {
 fn worker_killed_mid_job_exits_2_and_flags_incomplete() {
     // The worker prints some output, then its SSH session is killed,
     // like a preempted spot instance or an OOM kill.
-    let sshd = need_sshd!(Some("sh -c 'echo partial-gpu-output; sleep 1; kill -9 $PPID'"));
+    let sshd = need_sshd!(Some(
+        "sh -c 'echo partial-gpu-output; sleep 1; kill -9 $PPID'"
+    ));
     let r = sshd.run(&["probe", "worker"], &[]);
     assert_eq!(r.code, EXIT_UNREACHABLE, "{}", r.show());
-    assert!(r.stdout.contains("partial-gpu-output"), "live output should still be shown\n{}", r.show());
+    assert!(
+        r.stdout.contains("partial-gpu-output"),
+        "live output should still be shown\n{}",
+        r.show()
+    );
     r.assert_stderr_has(&["connection lost", "may be incomplete"]);
 }
 
@@ -375,8 +435,15 @@ fn worker_frozen_mid_job_is_detected_by_keepalive() {
         let _ = Command::new("kill").args(["-9", pid.trim()]).status();
     }
     assert_eq!(r.code, EXIT_UNREACHABLE, "{}", r.show());
-    r.assert_stderr_has(&["connection lost (worker stopped responding)", "may be incomplete"]);
-    assert!(r.elapsed < Duration::from_secs(40), "keepalive should end the wait\n{}", r.show());
+    r.assert_stderr_has(&[
+        "connection lost (worker stopped responding)",
+        "may be incomplete",
+    ]);
+    assert!(
+        r.elapsed < Duration::from_secs(40),
+        "keepalive should end the wait\n{}",
+        r.show()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -388,12 +455,25 @@ fn wrong_key_is_rejected_with_exit_4() {
     let sshd = need_sshd!(None);
     let stranger = sshd.dir.join("stranger_key");
     keygen(&stranger);
-    let line = profile("worker", "127.0.0.1", sshd.port, &current_user(), &stranger.display().to_string());
+    let line = profile(
+        "worker",
+        "127.0.0.1",
+        sshd.port,
+        &current_user(),
+        &stranger.display().to_string(),
+    );
     let kh = sshd.known_hosts.display().to_string();
-    let r = gpushift(&line, &["status", "worker"], &[("GPUSHIFT_KNOWN_HOSTS", &kh)]);
+    let r = gpushift(
+        &line,
+        &["status", "worker"],
+        &[("GPUSHIFT_KNOWN_HOSTS", &kh)],
+    );
     assert_eq!(r.code, EXIT_REJECTED, "{}", r.show());
     assert_eq!(r.stdout.trim(), "REJECTED\tworker", "{}", r.show());
-    r.assert_stderr_has(&["worker rejected connection (authentication failed)", "authorized_keys"]);
+    r.assert_stderr_has(&[
+        "worker rejected connection (authentication failed)",
+        "authorized_keys",
+    ]);
 }
 
 #[test]
@@ -405,7 +485,11 @@ fn changed_host_key_is_rejected_with_exit_4() {
     let other_pub = fs::read_to_string(other.with_extension("pub")).unwrap();
     let kh = sshd.dir.join("wrong_known_hosts");
     fs::write(&kh, format!("[127.0.0.1]:{} {other_pub}", sshd.port)).unwrap();
-    let r = gpushift(&sshd.profile(), &["status", "worker"], &[("GPUSHIFT_KNOWN_HOSTS", &kh.display().to_string())]);
+    let r = gpushift(
+        &sshd.profile(),
+        &["status", "worker"],
+        &[("GPUSHIFT_KNOWN_HOSTS", &kh.display().to_string())],
+    );
     assert_eq!(r.code, EXIT_REJECTED, "{}", r.show());
     r.assert_no_success_line();
     r.assert_stderr_has(&["host key not trusted", "Never disable host-key checking"]);
@@ -426,14 +510,12 @@ fn render_upload_dropped_mid_transfer_exits_2_without_claiming_success() {
         eprintln!("SKIPPED: sftp-server not installed");
         return;
     };
-    // GPUShift always uploads to this fixed path on the worker. The test
-    // worker is this machine, so start from a clean slate.
-    let remote_input = "/tmp/gpushift/input.blend";
-    let _ = fs::remove_file(remote_input);
-
     let scripts = temp_dir("transfer");
     let worker = scripts.join("worker.sh");
     let marker = scripts.join("crashed");
+    // GPUShift creates a per-job directory with `mkdir -p <job>/output`.
+    // The test worker is this machine, so the script records that directory.
+    let job_file = scripts.join("job_dir");
     // Setup commands run normally. For the transfer, a watchdog kills the
     // real SFTP server once 1 MiB of the upload has arrived (or after 10s).
     fs::write(
@@ -441,17 +523,20 @@ fn render_upload_dropped_mid_transfer_exits_2_without_claiming_success() {
         format!(
             "#!/bin/sh\n\
              case \"$SSH_ORIGINAL_COMMAND\" in\n\
-               mkdir*) exec sh -c \"$SSH_ORIGINAL_COMMAND\" ;;\n\
+               mkdir*)\n\
+                 d=${{SSH_ORIGINAL_COMMAND#mkdir -p }}; echo \"${{d%/output}}\" > {job}\n\
+                 exec sh -c \"$SSH_ORIGINAL_COMMAND\" ;;\n\
              esac\n\
+             input=\"$(cat {job})/input.blend\"\n\
              (\n\
                i=0\n\
-               while [ \"$(wc -c < {input} 2>/dev/null || echo 0)\" -lt 1048576 ] && [ $i -lt 1000 ]; do\n\
+               while [ \"$(wc -c < \"$input\" 2>/dev/null || echo 0)\" -lt 1048576 ] && [ $i -lt 1000 ]; do\n\
                  sleep 0.01; i=$((i+1))\n\
                done\n\
                touch {marker}; kill -9 $$\n\
              ) &\n\
              exec {sftp}\n",
-            input = remote_input,
+            job = job_file.display(),
             marker = marker.display(),
             sftp = sftp.display(),
         ),
@@ -467,13 +552,36 @@ fn render_upload_dropped_mid_transfer_exits_2_without_claiming_success() {
     let out_s = out_dir.display().to_string();
 
     let r = sshd.run(&["render", "worker", &blend_s, "1", &out_s], &[]);
-    let uploaded = fs::metadata(remote_input).map(|m| m.len()).unwrap_or(0);
-    let _ = fs::remove_file(remote_input);
+    let job_dir = fs::read_to_string(&job_file)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    assert!(
+        job_dir.starts_with("/tmp/gpushift/jobs/"),
+        "unexpected job dir {job_dir:?}\n{}",
+        r.show()
+    );
+    let uploaded = fs::metadata(format!("{job_dir}/input.blend"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let _ = fs::remove_dir_all(&job_dir);
 
-    assert!(marker.exists(), "the crash should happen during the transfer\n{}", r.show());
-    assert!(uploaded < 64 * 1024 * 1024, "upload should be partial, got {uploaded} bytes\n{}", r.show());
+    assert!(
+        marker.exists(),
+        "the crash should happen during the transfer\n{}",
+        r.show()
+    );
+    assert!(
+        uploaded < 64 * 1024 * 1024,
+        "upload should be partial, got {uploaded} bytes\n{}",
+        r.show()
+    );
     assert_eq!(r.code, EXIT_UNREACHABLE, "{}", r.show());
-    assert!(!r.stdout.contains("Render transferred"), "must not report a finished render\n{}", r.show());
+    assert!(
+        !r.stdout.contains("Render transferred"),
+        "must not report a finished render\n{}",
+        r.show()
+    );
     r.assert_stderr_has(&["connection lost", "may be incomplete", "scp:"]);
     let frames = fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0);
     assert_eq!(frames, 0, "no output should be downloaded\n{}", r.show());
@@ -482,7 +590,9 @@ fn render_upload_dropped_mid_transfer_exits_2_without_claiming_success() {
 #[test]
 fn failing_remote_command_exits_3_not_2() {
     // The test worker has no GPU tools, so the probe command itself fails.
-    let sshd = need_sshd!(Some("sh -c 'echo nvidia-smi: command not found >&2; exit 127'"));
+    let sshd = need_sshd!(Some(
+        "sh -c 'echo nvidia-smi: command not found >&2; exit 127'"
+    ));
     let r = sshd.run(&["probe", "worker"], &[]);
     assert_eq!(r.code, EXIT_REMOTE_FAILED, "{}", r.show());
     r.assert_stderr_has(&["remote command failed (exit 127)", "The worker was reached"]);
@@ -506,7 +616,11 @@ fn invalid_timeout_is_a_usage_error() {
 
 #[test]
 fn unknown_profile_is_a_usage_error() {
-    let r = gpushift(&profile("w", "127.0.0.1", 22, "tester", "-"), &["status", "nope"], &[]);
+    let r = gpushift(
+        &profile("w", "127.0.0.1", 22, "tester", "-"),
+        &["status", "nope"],
+        &[],
+    );
     assert_eq!(r.code, EXIT_USAGE, "{}", r.show());
     r.assert_stderr_has(&["Unknown profile: nope"]);
 }
