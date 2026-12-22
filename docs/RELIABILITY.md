@@ -1,6 +1,6 @@
 # Reliability case study: failing honestly
 
-**Status:** Validated by 13 automated tests against a real (throwaway) SSH server and by a scripted demo. See [Evidence](#evidence).
+**Status:** Validated by 14 automated tests against a real (throwaway) SSH server and by a scripted demo. See [Evidence](#evidence).
 
 ## The problem
 
@@ -65,6 +65,7 @@ Each test in `backend/tests/reliability.rs` runs the real `gpushift` binary as a
 | Booting / wedged | TCP server that accepts and never speaks | `2`, waits about the timeout and then stops |
 | Drops during handshake | Server sends an SSH banner, then closes | `2` |
 | Preempted mid-job | `ForceCommand` prints output, then kills its own session | `2`, partial output shown, "may be incomplete" |
+| Upload crashes mid-file | Worker's SFTP server is killed after 1 MiB of a 64 MiB `.blend` | `2`, no "Render transferred", nothing downloaded |
 | Frozen mid-job | `ForceCommand` sends `SIGSTOP` to its own session | `2` via keepalive, about 20s instead of hanging |
 | Wrong SSH key | Profile points to an unauthorised key | `4`, `REJECTED` |
 | Host key changed | known_hosts holds a different key | `4`, never connects |
@@ -74,11 +75,11 @@ Each test in `backend/tests/reliability.rs` runs the real `gpushift` binary as a
 
 The healthy control matters. It shows the tests can tell success from failure, rather than passing because everything fails.
 
-**The tests catch the original bug.** Run against the code from before this change, 12 of the 13 fail. The first one fails with `exit=0 … UNREACHABLE dead`.
+**The tests catch the original bug.** Run against the code from before this change, 12 of the original 13 fail. The first one fails with `exit=0 … UNREACHABLE dead`.
 
 ## Evidence
 
-- **Tests:** `cd backend && GPUSHIFT_REQUIRE_SSHD=1 cargo test --test reliability`. With OpenSSH 9.6 on Linux, all 13 passed on three consecutive runs, about 20s each.
+- **Tests:** `cd backend && GPUSHIFT_REQUIRE_SSHD=1 cargo test --test reliability`. With OpenSSH 9.6 on Linux, all 14 pass, about 21s per run.
 - **CI:** `.github/workflows/reliability.yml` installs OpenSSH and runs the suite with `GPUSHIFT_REQUIRE_SSHD=1`. In that mode, a missing sshd fails the build instead of quietly skipping tests. It then runs the demo.
 - **Demo:** `./scripts/reliability-demo.sh` plays the main failures as a terminal session. Its own exit code is nonzero if any scenario returns the wrong code.
 
@@ -92,8 +93,8 @@ The healthy control matters. It shows the tests can tell success from failure, r
 
 - A remote command that itself exits 255 is treated as a connection failure. That is SSH's protocol, not something GPUShift can distinguish.
 - The macOS app was updated to read the new exit codes. It has not been compiled in this Linux environment yet.
-- `scp` is covered by the same diagnosis path, but the test matrix does not yet include a transfer that drops mid-file.
+- The render upload test writes to `/tmp/gpushift/` on the machine running the tests, because GPUShift's remote paths are fixed and the test worker is local.
 
 ## Next
 
-Retries with backoff for idempotent commands (`status`, `probe`), a `--json` error format, and a mid-transfer failure test for `render`.
+Retries with backoff for idempotent commands (`status`, `probe`) and a `--json` error format.

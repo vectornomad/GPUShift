@@ -10,7 +10,7 @@
 - Upload `.blend` via SCP, render one frame on a remote Blender instance, download the output directory.
 - Opens installed Moonlight client for a separately configured Sunshine host.
 - SSH host-key verification enabled and batch-only login.
-- Honest failure handling: distinct exit codes (`0` ok, `1` usage/config, `2` unreachable or dropped mid-job, `3` remote command failed, `4` SSH rejected), diagnostics on stderr, bounded connect and keepalive timeouts. Covered by 13 automated tests against a throwaway SSH server. See [docs/RELIABILITY.md](docs/RELIABILITY.md).
+- Honest failure handling: distinct exit codes (`0` ok, `1` usage/config, `2` unreachable or dropped mid-job, `3` remote command failed, `4` SSH rejected), diagnostics on stderr, bounded connect and keepalive timeouts. Covered by 14 automated tests against a throwaway SSH server. See [docs/RELIABILITY.md](docs/RELIABILITY.md).
 
 ## Not implemented yet
 - Automatic provisioning, pricing and billing, idle shutdown, provider-account integrations, model transfer/cache, latency measurements, connection health background monitoring, multiple parallel jobs, true seamless routing of macOS apps or Metal device replacement.
